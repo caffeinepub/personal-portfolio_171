@@ -4,131 +4,534 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useActor } from "@/hooks/useActor";
 import { AnimatePresence, motion, useInView } from "motion/react";
+import type React from "react";
 import { useEffect, useRef, useState } from "react";
+// ─── Mini Router ─────────────────────────────────────────────────────────────
+function useNavigate() {
+  return (path: string) => {
+    window.history.pushState({}, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
+}
+function useLocation() {
+  const [pathname, setPathname] = useState(window.location.pathname);
+  useEffect(() => {
+    const handler = () => setPathname(window.location.pathname);
+    window.addEventListener("popstate", handler);
+    return () => window.removeEventListener("popstate", handler);
+  }, []);
+  return { pathname };
+}
+function useParams<T extends Record<string, string>>(): Partial<T> {
+  const { pathname } = useLocation();
+  const match = pathname.match(/^\/blog\/([^/]+)/);
+  return (match ? { slug: match[1] } : {}) as Partial<T>;
+}
+function Link({
+  to,
+  href,
+  children,
+  className,
+  onClick,
+}: {
+  to?: string;
+  href?: string;
+  children: React.ReactNode;
+  className?: string;
+  onClick?: () => void;
+}) {
+  const navigate = useNavigate();
+  const target = to ?? href ?? "#";
+  return (
+    <a
+      href={target}
+      className={className}
+      onClick={(e) => {
+        if (target.startsWith("#") || target.startsWith("http")) return;
+        e.preventDefault();
+        navigate(target);
+        onClick?.();
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+function Routes({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
+}
+function Route({ path, element }: { path: string; element: React.ReactNode }) {
+  const { pathname } = useLocation();
+  if (path === "/" && pathname === "/") return <>{element}</>;
+  if (path === "/blog" && pathname === "/blog") return <>{element}</>;
+  if (
+    path === "/blog/:slug" &&
+    pathname.startsWith("/blog/") &&
+    pathname !== "/blog/"
+  )
+    return <>{element}</>;
+  return null;
+}
+import { acf, acfArray, useWPPage } from "./hooks/useWordPress";
+import { WP_PAGE_IDS } from "./wp-config";
 
-// ─── SVG Icons ───────────────────────────────────────────────────────────────
+// ─── WordPress Integration ────────────────────────────────────────────────────
+
+const WP_BASE_URL = "https://iamprafulpatel.com";
+
+interface WPPost {
+  id: number;
+  title: { rendered: string };
+  excerpt: { rendered: string };
+  content: { rendered: string };
+  date: string;
+  slug: string;
+  _embedded?: {
+    "wp:featuredmedia"?: Array<{ source_url: string; alt_text: string }>;
+    "wp:term"?: Array<Array<{ id: number; name: string; slug: string }>>;
+  };
+}
+
+function usePosts() {
+  const [posts, setPosts] = useState<WPPost[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLoading(true);
+    fetch(`${WP_BASE_URL}/wp-json/wp/v2/posts?_embed&per_page=9&status=publish`)
+      .then((r) => {
+        if (!r.ok) throw new Error("Failed to fetch posts");
+        return r.json();
+      })
+      .then((data) => {
+        setPosts(data);
+        setLoading(false);
+      })
+      .catch((e) => {
+        setError(e.message);
+        setLoading(false);
+      });
+  }, []);
+
+  return { posts, loading, error };
+}
+
+function usePostBySlug(slug: string | undefined) {
+  const [post, setPost] = useState<WPPost | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!slug) return;
+    setLoading(true);
+    setPost(null);
+    fetch(
+      `${WP_BASE_URL}/wp-json/wp/v2/posts?slug=${encodeURIComponent(slug)}&_embed`,
+    )
+      .then((r) => {
+        if (!r.ok) throw new Error("Failed to fetch post");
+        return r.json();
+      })
+      .then((data: WPPost[]) => {
+        setPost(data[0] ?? null);
+        setLoading(false);
+      })
+      .catch((e) => {
+        setError(e.message);
+        setLoading(false);
+      });
+  }, [slug]);
+
+  return { post, loading, error };
+}
+
+function stripHtml(html: string): string {
+  return html.replace(/<[^>]+>/g, "").trim();
+}
+
+function formatDate(dateStr: string): string {
+  return new Date(dateStr).toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+}
+
+function readingTime(content: string): number {
+  const words = stripHtml(content).split(/\s+/).filter(Boolean).length;
+  return Math.max(1, Math.round(words / 200));
+}
+
+// ─── Blog Components ──────────────────────────────────────────────────────────
+
+function BlogCardSkeleton() {
+  return (
+    <div className="rounded-2xl overflow-hidden border border-border bg-card animate-pulse">
+      <div className="h-48 bg-muted" />
+      <div className="p-5 space-y-3">
+        <div className="h-4 bg-muted rounded w-1/4" />
+        <div className="h-5 bg-muted rounded w-3/4" />
+        <div className="h-4 bg-muted rounded w-full" />
+        <div className="h-4 bg-muted rounded w-2/3" />
+        <div className="h-4 bg-muted rounded w-1/3 mt-4" />
+      </div>
+    </div>
+  );
+}
+
+function BlogSection({ limit }: { limit?: number }) {
+  const navigate = useNavigate();
+  const { posts, loading, error } = usePosts();
+  const displayedPosts = limit ? posts.slice(0, limit) : posts;
+  const skeletonCount = limit ?? 6;
+
+  return (
+    <section id="blog" className="py-20 md:py-28 bg-background">
+      <div className="max-w-6xl mx-auto px-6">
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true, amount: 0.3 }}
+          transition={{ duration: 0.5 }}
+          className="text-center mb-14"
+        >
+          <p className="text-xs font-semibold tracking-widest text-primary uppercase mb-2">
+            Thoughts & Tutorials
+          </p>
+          <h2 className="text-3xl md:text-4xl font-bold text-foreground">
+            Blog &amp; Insights
+          </h2>
+          <p className="mt-3 text-muted-foreground max-w-xl mx-auto">
+            Tips, tutorials, and experiences from years of working across
+            WordPress, React, DevOps, and beyond.
+          </p>
+        </motion.div>
+
+        {error && (
+          <div
+            className="flex flex-col items-center gap-4 py-16 text-muted-foreground"
+            data-ocid="blog.error_state"
+          >
+            <WordPressIcon className="w-12 h-12 opacity-40" />
+            <p className="text-lg">
+              Could not load posts. Please check back later.
+            </p>
+          </div>
+        )}
+
+        {loading && !error && (
+          <div
+            className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8"
+            data-ocid="blog.loading_state"
+          >
+            {Array.from({ length: skeletonCount }, (_, i) => `s${i}`).map(
+              (k) => (
+                <BlogCardSkeleton key={k} />
+              ),
+            )}
+          </div>
+        )}
+
+        {!loading && !error && posts.length === 0 && (
+          <div
+            className="text-center py-16 text-muted-foreground"
+            data-ocid="blog.empty_state"
+          >
+            No posts published yet.
+          </div>
+        )}
+
+        {!loading && !error && displayedPosts.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+            {displayedPosts.map((post, i) => {
+              const featuredImg =
+                post._embedded?.["wp:featuredmedia"]?.[0]?.source_url;
+              const altText =
+                post._embedded?.["wp:featuredmedia"]?.[0]?.alt_text ??
+                post.title.rendered;
+              const category = post._embedded?.["wp:term"]?.[0]?.[0]?.name;
+              const excerpt = stripHtml(post.excerpt.rendered);
+              const truncated =
+                excerpt.length > 120 ? `${excerpt.slice(0, 120)}…` : excerpt;
+
+              return (
+                <motion.article
+                  key={post.id}
+                  initial={{ opacity: 0, y: 24 }}
+                  whileInView={{ opacity: 1, y: 0 }}
+                  viewport={{ once: true, amount: 0.15 }}
+                  transition={{ duration: 0.4, delay: i * 0.06 }}
+                  className="group rounded-2xl overflow-hidden border border-border bg-card hover:border-primary hover:shadow-xl transition-all duration-300 cursor-pointer flex flex-col"
+                  onClick={() => navigate(`/blog/${post.slug}`)}
+                  data-ocid={`blog.item.${i + 1}`}
+                >
+                  <div className="h-48 overflow-hidden flex-shrink-0">
+                    {featuredImg ? (
+                      <img
+                        src={featuredImg}
+                        alt={altText}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-gradient-to-br from-primary/80 to-primary/40 flex items-center justify-center">
+                        <WordPressIcon className="w-12 h-12 opacity-40" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-5 flex flex-col flex-1">
+                    {category && (
+                      <span className="text-xs font-bold uppercase tracking-widest text-amber-600 mb-2">
+                        {category}
+                      </span>
+                    )}
+                    <h3 className="text-base font-bold text-foreground mb-2 leading-snug group-hover:text-primary transition-colors">
+                      {stripHtml(post.title.rendered)}
+                    </h3>
+                    <p className="text-sm text-muted-foreground leading-relaxed flex-1">
+                      {truncated}
+                    </p>
+                    <div className="flex items-center justify-between mt-4 pt-3 border-t border-border">
+                      <span className="text-xs text-muted-foreground">
+                        {formatDate(post.date)}
+                      </span>
+                      <span
+                        className="text-sm font-semibold text-primary group-hover:underline"
+                        data-ocid={`blog.button.${i + 1}`}
+                      >
+                        Read More →
+                      </span>
+                    </div>
+                  </div>
+                </motion.article>
+              );
+            })}
+          </div>
+        )}
+        {!loading && !error && limit && posts.length > limit && (
+          <div className="flex justify-center mt-10">
+            <button
+              type="button"
+              onClick={() => navigate("/blog")}
+              className="px-8 py-3 rounded-full font-semibold text-base text-white transition-opacity hover:opacity-90"
+              style={{ backgroundColor: "oklch(0.35 0.12 148)" }}
+              data-ocid="blog.view_all_button"
+            >
+              View All Posts →
+            </button>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function BlogDetailSkeleton() {
+  return (
+    <div
+      className="max-w-3xl mx-auto px-6 py-16 space-y-6 animate-pulse"
+      data-ocid="blog.loading_state"
+    >
+      <div className="h-64 bg-muted rounded-2xl" />
+      <div className="h-8 bg-muted rounded w-2/3" />
+      <div className="h-4 bg-muted rounded w-1/4" />
+      <div className="space-y-3 mt-6">
+        {["90%", "75%", "85%", "70%", "95%", "80%", "65%", "88%"].map((w) => (
+          <div key={w} className="h-4 bg-muted rounded" style={{ width: w }} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function BlogDetail() {
+  const { slug } = useParams<{ slug: string }>();
+  const navigate = useNavigate();
+  const onBack = () => navigate("/blog");
+  const { post, loading, error } = usePostBySlug(slug);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (post?.title?.rendered) {
+      document.title = `${stripHtml(post.title.rendered)} | Praful Patel`;
+    } else {
+      document.title = "Blog | Praful Patel";
+    }
+    return () => {
+      document.title = "Praful Patel | WordPress & Full-Stack Developer";
+    };
+  }, [post?.title?.rendered]);
+
+  useEffect(() => {
+    if (contentRef.current && post?.content?.rendered) {
+      contentRef.current.innerHTML = post.content.rendered;
+    }
+  }, [post?.content?.rendered]);
+
+  return (
+    <div className="min-h-screen bg-background">
+      <div className="max-w-3xl mx-auto px-6 pt-8 pb-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline mb-6"
+          data-ocid="blog.secondary_button"
+        >
+          ← Back to Blog
+        </button>
+      </div>
+
+      {loading && <BlogDetailSkeleton />}
+
+      {error && (
+        <div
+          className="flex flex-col items-center gap-4 py-24 text-muted-foreground"
+          data-ocid="blog.error_state"
+        >
+          <WordPressIcon className="w-12 h-12 opacity-40" />
+          <p className="text-lg">
+            Could not load this post. Please try again later.
+          </p>
+          <button
+            type="button"
+            onClick={onBack}
+            className="text-primary font-semibold hover:underline"
+            data-ocid="blog.secondary_button"
+          >
+            ← Back to Blog
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && post && (
+        <motion.article
+          initial={{ opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4 }}
+          className="max-w-3xl mx-auto px-6 pb-20"
+        >
+          {post._embedded?.["wp:featuredmedia"]?.[0]?.source_url && (
+            <div className="rounded-2xl overflow-hidden mb-8 aspect-video">
+              <img
+                src={post._embedded["wp:featuredmedia"][0].source_url}
+                alt={
+                  post._embedded["wp:featuredmedia"][0].alt_text ??
+                  stripHtml(post.title.rendered)
+                }
+                className="w-full h-full object-cover"
+              />
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2 mb-4">
+            {post._embedded?.["wp:term"]?.[0]?.map((term) => (
+              <span
+                key={term.id}
+                className="text-xs font-bold uppercase tracking-widest text-amber-600 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full"
+              >
+                {term.name}
+              </span>
+            ))}
+          </div>
+
+          <h1 className="text-3xl md:text-4xl font-bold text-foreground mb-3 leading-tight">
+            {stripHtml(post.title.rendered)}
+          </h1>
+
+          <div className="flex items-center gap-4 text-sm text-muted-foreground mb-10 pb-6 border-b border-border">
+            <span>{formatDate(post.date)}</span>
+            <span>·</span>
+            <span>{readingTime(post.content.rendered)} min read</span>
+          </div>
+
+          <div className="wp-content" ref={contentRef} />
+        </motion.article>
+      )}
+    </div>
+  );
+}
+
+// ─── Brand Icons (SimpleIcons CDN) ─────────────────────────────────────────
 
 function WordPressIcon({ className = "w-10 h-10" }: { className?: string }) {
+  const isWhite = className?.includes("text-white");
+  const color = isWhite ? "ffffff" : "21759B";
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="currentColor"
+    <img
+      src={`https://cdn.simpleicons.org/wordpress/${color}`}
+      alt="WordPress"
+      className={className?.replace("text-white", "")}
+    />
+  );
+}
+
+function WooCommerceIcon({ className = "w-10 h-10" }: { className?: string }) {
+  return (
+    <img
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/woocommerce/woocommerce-original.svg"
+      alt="WooCommerce"
       className={className}
-    >
-      <path d="M12 2C6.486 2 2 6.486 2 12s4.486 10 10 10 10-4.486 10-10S17.514 2 12 2zm0 1.542c2.374 0 4.538.87 6.2 2.298L3.84 18.2A8.456 8.456 0 0 1 3.542 12c0-4.665 3.793-8.458 8.458-8.458zm0 16.916a8.41 8.41 0 0 1-4.755-1.464l6.655-19.33A8.458 8.458 0 0 1 20.458 12c0 4.665-3.793 8.458-8.458 8.458z" />
-    </svg>
+    />
   );
 }
 
-function WooCommerceIcon() {
+function ShopifyIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className="w-10 h-10"
-    >
-      <path d="M2.185 0C.97 0 0 .97 0 2.185v15.748c0 1.215.97 2.185 2.185 2.185h8.25l-.985 2.584 3.55-2.584h8.815C22.03 20.118 23 19.148 23 17.933V2.185C23 .97 22.03 0 20.815 0H2.185zm.748 3.647h17.134c.305 0 .553.248.553.553v9.298c0 .305-.248.553-.553.553H2.933a.553.553 0 0 1-.553-.553V4.2c0-.305.248-.553.553-.553zm1.66 1.77c-.37 0-.654.326-.608.694l.672 5.378c.046.37.386.64.758.594.124-.016.234-.065.326-.136l2.188-1.82 1.56 1.56a.617.617 0 0 0 .872 0l1.56-1.56 2.188 1.82a.617.617 0 0 0 .87-.87l-2.56-2.13a.617.617 0 0 0-.788 0l-1.56 1.56-1.56-1.56a.617.617 0 0 0-.788 0L5.2 9.888l-.558-4.47h-.05z" />
-    </svg>
+    <img
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/shopify/shopify-original.svg"
+      alt="Shopify"
+      className={className}
+    />
   );
 }
 
-function ShopifyIcon() {
+function TailwindIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className="w-10 h-10"
-    >
-      <path d="M15.337 23.979l7.216-1.561s-2.597-17.566-2.617-17.693c-.019-.126-.126-.206-.232-.206s-2.065-.145-2.065-.145-.136-.136-1.365-1.345v-.01c-.01 0-.835-.794-1.881-1.784-.058.175-.126.35-.213.534C13.703.942 13.043.3 12.218.3c-.058 0-.117 0-.175.01C11.81.116 11.51 0 11.23 0c-2.249 0-3.333 2.81-3.672 4.237-.883.272-1.503.466-1.571.485-.485.155-.5.165-.562.62C5.376 5.77 3.5 20.463 3.5 20.463l11.837 1.986v1.53z" />
-    </svg>
+    <img
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/tailwindcss/tailwindcss-original.svg"
+      alt="Tailwind CSS"
+      className={className}
+    />
   );
 }
 
-function TailwindIcon() {
+function ReactIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className="w-10 h-10"
-    >
-      <path d="M12.001 4.8c-3.2 0-5.2 1.6-6 4.8 1.2-1.6 2.6-2.2 4.2-1.8.913.228 1.565.89 2.288 1.624C13.666 10.618 15.027 12 18.001 12c3.2 0 5.2-1.6 6-4.8-1.2 1.6-2.6 2.2-4.2 1.8-.913-.228-1.565-.89-2.288-1.624C16.337 6.182 14.976 4.8 12.001 4.8zm-6 7.2c-3.2 0-5.2 1.6-6 4.8 1.2-1.6 2.6-2.2 4.2-1.8.913.228 1.565.89 2.288 1.624 1.177 1.194 2.538 2.576 5.512 2.576 3.2 0 5.2-1.6 6-4.8-1.2 1.6-2.6 2.2-4.2 1.8-.913-.228-1.565-.89-2.288-1.624C10.337 13.382 8.976 12 6.001 12z" />
-    </svg>
+    <img
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/react/react-original.svg"
+      alt="React"
+      className={className}
+    />
   );
 }
 
-function ReactIcon() {
+function AutomationIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className="w-10 h-10"
-    >
-      <path d="M14.448 13.6c-.24.37-.487.733-.742 1.083-.42.044-.848.066-1.28.066s-.866-.022-1.286-.066a24.4 24.4 0 0 1-.742-1.083 24.42 24.42 0 0 1-.683-1.2 24.42 24.42 0 0 1 .683-1.2c.24-.37.487-.733.742-1.083.42-.044.848-.066 1.286-.066s.866.022 1.286.066c.255.35.502.714.742 1.083.25.383.478.783.683 1.2a24.42 24.42 0 0 1-.689 1.2zM12.426 4.8c3.2 0 5.2 1.6 6 4.8-1.2-1.6-2.6-2.2-4.2-1.8-.913.228-1.565.89-2.288 1.624C10.761 10.618 9.4 12 6.426 12c.8-3.2 2.8-4.8 6-7.2zM12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zM6.17 8.612c.524-.9 1.228-1.706 2.072-2.327 1.033-.758 2.275-1.206 3.667-1.278C14.437 4.893 16.677 6.3 17.83 8.612c1.153 2.312.937 5.083-.556 7.176C15.83 17.8 14.04 19 12 19c-2.04 0-3.83-1.2-5.274-3.212-1.493-2.093-1.71-4.864-.556-7.176z" />
-    </svg>
+    <img
+      src="https://cdn.simpleicons.org/n8n/EA4B71"
+      alt="N8N Automation"
+      className={className}
+    />
   );
 }
 
-function AutomationIcon() {
+function CmsIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="w-10 h-10"
-    >
-      <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
-      <circle cx="12" cy="12" r="4" />
-    </svg>
+    <img
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/nextjs/nextjs-original.svg"
+      alt="Headless CMS"
+      className={className}
+    />
   );
 }
 
-function CmsIcon() {
+function DevOpsIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="w-10 h-10"
-    >
-      <rect x="2" y="3" width="20" height="14" rx="2" />
-      <path d="M8 21h8M12 17v4" />
-      <path d="M7 8h10M7 11h6" />
-    </svg>
-  );
-}
-
-function DevOpsIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="w-10 h-10"
-    >
-      <rect x="2" y="2" width="20" height="8" rx="2" />
-      <rect x="2" y="14" width="20" height="8" rx="2" />
-      <circle cx="6" cy="6" r="1" fill="currentColor" stroke="none" />
-      <circle cx="10" cy="6" r="1" fill="currentColor" stroke="none" />
-      <circle cx="6" cy="18" r="1" fill="currentColor" stroke="none" />
-      <circle cx="10" cy="18" r="1" fill="currentColor" stroke="none" />
-    </svg>
+    <img
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/linux/linux-original.svg"
+      alt="DevOps & Hosting"
+      className={className}
+    />
   );
 }
 
@@ -238,56 +641,56 @@ const skills: SkillCard[] = [
     name: "WordPress Development",
     description:
       "Expert in theme and plugin development, custom post types, and WooCommerce. Builds performant, scalable WordPress solutions tailored to client requirements using PHP, JavaScript, and WordPress APIs.",
-    color: "#21759B",
+    color: "#2d6a4f",
   },
   {
     icon: <WooCommerceIcon />,
     name: "WooCommerce & eCommerce",
     description:
       "Specializes in WooCommerce store setup, product catalog exports, payment gateway integrations, and store performance optimization. Delivers full-featured online shopping experiences.",
-    color: "#96588A",
+    color: "#b5860d",
   },
   {
     icon: <ShopifyIcon />,
     name: "Shopify & Wix",
     description:
       "Builds and customizes Shopify stores with theme development and app integrations. Also creates polished Wix websites for businesses seeking drag-and-drop simplicity with professional results.",
-    color: "#96BF48",
+    color: "#40916c",
   },
   {
     icon: <TailwindIcon />,
     name: "HTML / CSS Frameworks",
     description:
       "Proficient in Tailwind CSS, Bootstrap, and custom CSS architectures. Crafts pixel-perfect, fully responsive layouts with clean, maintainable markup and modern design systems.",
-    color: "#38BDF8",
+    color: "#52b788",
   },
   {
     icon: <ReactIcon />,
     name: "React.js & Next.js",
     description:
       "Develops dynamic UIs with React and server-rendered apps using Next.js SSR/SSG. Brings modern JavaScript best practices, component architecture, and performance optimization to every project.",
-    color: "#61DAFB",
+    color: "#c9a227",
   },
   {
     icon: <AutomationIcon />,
     name: "AI & Automation",
     description:
       "Builds intelligent automation workflows using GoHighLevel CRM, N8N, Make (Integromat), and custom webhooks. Integrates Monday.com for project management and streamlines repetitive business processes.",
-    color: "#FF6B35",
+    color: "#b5860d",
   },
   {
     icon: <CmsIcon />,
     name: "Headless CMS",
     description:
       "Architects headless solutions with ContentStack paired with React.js and Next.js frontends. Delivers API-first content management with blazing fast delivery and flexible presentation layers.",
-    color: "#7C3AED",
+    color: "#2d6a4f",
   },
   {
     icon: <DevOpsIcon />,
     name: "DevOps & Hosting",
     description:
       "Manages cPanel, cloud servers, and Manage WP environments. Handles email hosting, website monitoring, DNS management, and deployment pipelines to keep sites fast, secure, and always online.",
-    color: "#10B981",
+    color: "#40916c",
   },
 ];
 
@@ -296,6 +699,8 @@ const skills: SkillCard[] = [
 function Header() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const location = useLocation();
+  const isHomePage = location.pathname === "/";
 
   useEffect(() => {
     const handleScroll = () => setScrolled(window.scrollY > 20);
@@ -308,57 +713,103 @@ function Header() {
     { label: "About", href: "#about" },
     { label: "Achievements", href: "#achievements" },
     { label: "Skills", href: "#skills" },
+    { label: "Tech Stack", href: "#tech-stack" },
+    { label: "Blog", href: "#blog", isBlog: true },
     { label: "Contact", href: "#contact" },
   ];
 
   const handleNavClick = (href: string) => {
     setMenuOpen(false);
-    const el = document.querySelector(href);
-    if (el) el.scrollIntoView({ behavior: "smooth" });
+    setTimeout(() => {
+      const el = document.querySelector(href);
+      if (el) el.scrollIntoView({ behavior: "smooth" });
+    }, 300);
   };
 
   return (
     <header
-      className={`fixed top-0 left-0 right-0 z-50 transition-all duration-300 ${
+      className={`fixed top-0 left-0 right-0 z-50 bg-primary transition-all duration-300 ${
         scrolled ? "shadow-lg" : ""
       }`}
-      style={{ backgroundColor: "#2C3F4E" }}
     >
       <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
         {/* Brand */}
-        <button
-          type="button"
-          onClick={() => handleNavClick("#home")}
-          className="flex flex-col leading-none"
-          data-ocid="nav.link"
-        >
-          <span className="text-xs font-semibold tracking-[0.2em] text-white/60 uppercase">
-            Praful
-          </span>
-          <span className="text-lg font-bold tracking-[0.15em] text-white uppercase">
-            Patel
-          </span>
-        </button>
+        {isHomePage ? (
+          <button
+            type="button"
+            onClick={() => handleNavClick("#home")}
+            className="flex flex-col leading-none"
+            data-ocid="nav.link"
+          >
+            <span className="text-xs font-semibold tracking-[0.2em] text-white/60 uppercase">
+              Praful
+            </span>
+            <span className="text-lg font-bold tracking-[0.15em] text-white uppercase">
+              Patel
+            </span>
+          </button>
+        ) : (
+          <Link
+            to="/"
+            className="flex flex-col leading-none"
+            data-ocid="nav.link"
+          >
+            <span className="text-xs font-semibold tracking-[0.2em] text-white/60 uppercase">
+              Praful
+            </span>
+            <span className="text-lg font-bold tracking-[0.15em] text-white uppercase">
+              Patel
+            </span>
+          </Link>
+        )}
 
         {/* Desktop nav */}
         <nav
           className="hidden md:flex items-center gap-8"
           aria-label="Main navigation"
         >
-          {navLinks.map((link) => (
-            <a
-              key={link.label}
-              href={link.href}
-              onClick={(e) => {
-                e.preventDefault();
-                handleNavClick(link.href);
-              }}
-              className="text-sm font-medium text-white/80 hover:text-white transition-colors"
-              data-ocid="nav.link"
-            >
-              {link.label}
-            </a>
-          ))}
+          {navLinks.map((link) =>
+            link.isBlog ? (
+              isHomePage ? (
+                <a
+                  key={link.label}
+                  href={link.href}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    handleNavClick(link.href);
+                  }}
+                  className="text-sm font-medium text-white/80 hover:text-white transition-colors"
+                  data-ocid="nav.link"
+                >
+                  {link.label}
+                </a>
+              ) : (
+                <Link
+                  key={link.label}
+                  to="/blog"
+                  className="text-sm font-medium text-white/80 hover:text-white transition-colors"
+                  data-ocid="nav.link"
+                >
+                  {link.label}
+                </Link>
+              )
+            ) : (
+              <a
+                key={link.label}
+                href={isHomePage ? link.href : `/${link.href}`}
+                onClick={(e) => {
+                  if (isHomePage) {
+                    e.preventDefault();
+                    handleNavClick(link.href);
+                  }
+                }}
+                className="text-sm font-medium text-white/80 hover:text-white transition-colors"
+                data-ocid="nav.link"
+              >
+                {link.label}
+              </a>
+            ),
+          )}
           <a
             href="/resume.pdf"
             target="_blank"
@@ -391,23 +842,54 @@ function Header() {
             exit={{ opacity: 0, height: 0 }}
             transition={{ duration: 0.25 }}
             className="md:hidden overflow-hidden"
-            style={{ backgroundColor: "#263545" }}
+            style={{ backgroundColor: "oklch(0.28 0.10 148)" }}
           >
             <nav className="flex flex-col px-6 py-4 gap-4">
-              {navLinks.map((link) => (
-                <a
-                  key={link.label}
-                  href={link.href}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    handleNavClick(link.href);
-                  }}
-                  className="text-sm font-medium text-white/80 hover:text-white py-2 transition-colors"
-                  data-ocid="nav.link"
-                >
-                  {link.label}
-                </a>
-              ))}
+              {navLinks.map((link) =>
+                link.isBlog ? (
+                  isHomePage ? (
+                    <a
+                      key={link.label}
+                      href={link.href}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleNavClick(link.href);
+                      }}
+                      className="text-sm font-medium text-white/80 hover:text-white py-2 transition-colors"
+                      data-ocid="nav.link"
+                    >
+                      {link.label}
+                    </a>
+                  ) : (
+                    <Link
+                      key={link.label}
+                      to="/blog"
+                      onClick={() => setMenuOpen(false)}
+                      className="text-sm font-medium text-white/80 hover:text-white py-2 transition-colors"
+                      data-ocid="nav.link"
+                    >
+                      {link.label}
+                    </Link>
+                  )
+                ) : (
+                  <a
+                    key={link.label}
+                    href={isHomePage ? link.href : `/${link.href}`}
+                    onClick={(e) => {
+                      if (isHomePage) {
+                        e.preventDefault();
+                        handleNavClick(link.href);
+                      } else {
+                        setMenuOpen(false);
+                      }
+                    }}
+                    className="text-sm font-medium text-white/80 hover:text-white py-2 transition-colors"
+                    data-ocid="nav.link"
+                  >
+                    {link.label}
+                  </a>
+                ),
+              )}
               <a
                 href="/resume.pdf"
                 target="_blank"
@@ -426,6 +908,21 @@ function Header() {
 }
 
 function HeroSection() {
+  const { data: heroData } = useWPPage(WP_PAGE_IDS.hero);
+  const cyclingTitles = [
+    "WordPress Expert",
+    "React Developer",
+    "Full-Stack Developer",
+    "AI Automation Builder",
+  ];
+  const [cyclingTitleIndex, setCyclingTitleIndex] = useState(0);
+  const cyclingTitle = cyclingTitles[cyclingTitleIndex];
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setCyclingTitleIndex((prev) => (prev + 1) % cyclingTitles.length);
+    }, 2500);
+    return () => clearInterval(interval);
+  }, []);
   return (
     <section id="home" className="pt-28 pb-20 md:pt-36 md:pb-28 bg-background">
       <div className="max-w-6xl mx-auto px-6">
@@ -443,7 +940,7 @@ function HeroSection() {
                 width: 360,
                 height: 420,
                 background:
-                  "linear-gradient(135deg, #2C3F4E 0%, #4a6fa5 50%, #344B5A 100%)",
+                  "linear-gradient(135deg, oklch(0.25 0.10 148) 0%, oklch(0.38 0.13 148) 50%, oklch(0.28 0.08 140) 100%)",
               }}
             >
               <div className="absolute top-8 right-8 w-24 h-24 rounded-full bg-white/10" />
@@ -455,7 +952,7 @@ function HeroSection() {
                     width: 120,
                     height: 120,
                     background:
-                      "linear-gradient(180deg, #6B9EC7 0%, #4a6fa5 100%)",
+                      "linear-gradient(180deg, oklch(0.55 0.12 148) 0%, oklch(0.38 0.13 148) 100%)",
                     boxShadow: "0 4px 24px rgba(0,0,0,0.25)",
                   }}
                 >
@@ -482,21 +979,19 @@ function HeroSection() {
                 </div>
                 <div className="text-center">
                   <p className="text-white font-bold text-xl tracking-wide">
-                    Praful Patel
+                    {acf(heroData, "hero_name", "Praful Patel")}
                   </p>
                   <p className="text-white/60 text-sm mt-1">
-                    Full-Stack Web Developer
+                    {acf(heroData, "hero_title", "Full-Stack")}{" "}
+                    {acf(heroData, "hero_title_italic", "Web Developer")}
                   </p>
                 </div>
               </div>
               <div className="absolute bottom-6 right-6 bg-white/10 backdrop-blur-sm border border-white/20 rounded-lg px-3 py-2">
                 <p className="text-white text-xs font-semibold">
-                  8+ Years Experience
+                  {acf(heroData, "hero_years_experience", "8+")} Years
+                  Experience
                 </p>
-                <div className="flex items-center gap-1 mt-1">
-                  <div className="w-2 h-2 rounded-full bg-green-400 animate-pulse" />
-                  <p className="text-white/70 text-xs">Open to work</p>
-                </div>
               </div>
             </div>
           </motion.div>
@@ -509,22 +1004,38 @@ function HeroSection() {
             className="flex flex-col gap-5"
           >
             <p className="text-sm font-semibold tracking-widest text-muted-foreground uppercase">
-              👋 Hello, I'm Praful
+              {acf(heroData, "hero_greeting", "👋 Hello, I'm Praful")}
             </p>
             <h1 className="text-4xl md:text-5xl font-bold text-foreground leading-tight">
-              Full-Stack{" "}
+              Hi, I'm a{" "}
               <span
-                className="font-display italic"
-                style={{ color: "#2C3F4E" }}
+                className="relative inline-block"
+                style={{ minWidth: "14ch" }}
               >
-                Web Developer
+                <AnimatePresence mode="wait">
+                  <motion.span
+                    key={cyclingTitle}
+                    initial={{ opacity: 0, y: 14 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -14 }}
+                    transition={{ duration: 0.38, ease: "easeInOut" }}
+                    className="font-display italic"
+                    style={{
+                      color: "oklch(0.35 0.12 148)",
+                      display: "inline-block",
+                    }}
+                  >
+                    {cyclingTitle}
+                  </motion.span>
+                </AnimatePresence>
               </span>
             </h1>
             <p className="text-base md:text-lg text-muted-foreground leading-relaxed">
-              Building powerful digital experiences with WordPress, React,
-              Next.js, and AI automation. From custom eCommerce stores to
-              headless CMS architectures — I deliver end-to-end web solutions
-              that scale.
+              {acf(
+                heroData,
+                "hero_description",
+                "Building powerful digital experiences with WordPress, React, Next.js, and AI automation. From custom eCommerce stores to headless CMS architectures — I deliver end-to-end web solutions that scale.",
+              )}
             </p>
             <div className="flex flex-wrap gap-4 mt-2">
               <Button
@@ -534,7 +1045,10 @@ function HeroSection() {
                     ?.scrollIntoView({ behavior: "smooth" });
                 }}
                 className="px-8 py-3 rounded-full font-semibold text-base"
-                style={{ backgroundColor: "#2C3F4E", color: "#fff" }}
+                style={{
+                  backgroundColor: "oklch(0.35 0.12 148)",
+                  color: "#fff",
+                }}
                 data-ocid="hero.primary_button"
               >
                 Explore My Skills
@@ -580,7 +1094,7 @@ function HighlightCard({
       transition={{ duration: 0.55, ease: "easeOut", delay }}
       className="rounded-2xl p-7 border-0 border-l-4 shadow-sm"
       style={{
-        backgroundColor: "#F3F6F9",
+        backgroundColor: "oklch(0.96 0.02 130)",
         borderLeftColor: accentColor,
         borderLeftWidth: "4px",
         borderStyle: "solid",
@@ -596,6 +1110,7 @@ function HighlightCard({
 }
 
 function AboutSection() {
+  const { data: aboutData } = useWPPage(WP_PAGE_IDS.about);
   const ref = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
 
@@ -610,46 +1125,64 @@ function AboutSection() {
     return () => observer.disconnect();
   }, []);
 
-  const highlights = [
+  const defaultHighlights = [
     {
       title: "Creative Digital Experiences",
       description:
         "Leads projects that integrate advanced technologies, ensuring exceptional quality while fostering a collaborative environment prioritizing user-centric design and impactful digital experiences tailored to client needs.",
       icon: "✨",
-      accentColor: "#2C3F4E",
+      accentColor: "oklch(0.35 0.12 148)",
     },
     {
       title: "Empowering Team Leadership",
       description:
-        "With over 8 years of experience, inspires his team at Krishaweb, promoting innovation and continuous learning to achieve excellence in WordPress, React, and modern web development.",
+        "With over 8 years of experience, promoting innovation and continuous learning to achieve excellence in WordPress, React, and modern web development.",
       icon: "🚀",
-      accentColor: "#3D5A73",
+      accentColor: "oklch(0.45 0.10 148)",
     },
     {
       title: "User-Centric Design",
       description:
         "Advocates for user-centric design principles, enhancing UX/UI to create engaging digital experiences that resonate with users and meet the diverse needs of clients.",
       icon: "🎯",
-      accentColor: "#4E7190",
+      accentColor: "oklch(0.55 0.10 148)",
     },
     {
       title: "Cutting-Edge Technologies",
       description:
         "Integrates the latest technologies — from AI automation with N8N and Make, to headless CMS with ContentStack — delivering high-quality web solutions that stand out.",
       icon: "⚡",
-      accentColor: "#5C8499",
+      accentColor: "oklch(0.65 0.10 148)",
     },
   ];
 
-  const quickFacts = [
+  const defaultQuickFacts = [
     { icon: "📍", label: "Based in India" },
     { icon: "💼", label: "8+ Years Experience" },
-    { icon: "🏢", label: "Krishaweb" },
     { icon: "🌐", label: "WordPress Community Organiser" },
+    { icon: "🎤", label: "WordCamp Speaker & Organiser" },
+    { icon: "🤝", label: "Available for Freelance" },
+    { icon: "🌍", label: "Remote-Friendly & Global Clients" },
+    { icon: "⚡", label: "Open Source Contributor" },
   ];
 
+  const highlights = acfArray(aboutData, "about_highlights", defaultHighlights);
+  const quickFacts = acfArray(
+    aboutData,
+    "about_quick_facts",
+    defaultQuickFacts,
+  );
+  const aboutTagsRaw = aboutData?.acf?.about_tags;
+  const dynamicTags =
+    typeof aboutTagsRaw === "string" && aboutTagsRaw.trim()
+      ? aboutTagsRaw
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean)
+      : null;
+
   return (
-    <section id="about" ref={ref} className="py-20 md:py-28 bg-white">
+    <section id="about" ref={ref} className="py-20 md:py-28 bg-background">
       <div className="max-w-6xl mx-auto px-6">
         <div className="flex flex-col gap-10">
           <motion.div
@@ -674,25 +1207,27 @@ function AboutSection() {
               className="flex flex-col gap-6 md:sticky md:top-24 md:self-start"
             >
               <p className="text-base text-muted-foreground leading-relaxed">
-                Praful Patel is a seasoned Full-Stack Web Developer with over 8
-                years of experience, leading projects at Krishaweb with a focus
-                on user-centric design, fostering creativity and collaboration
-                to deliver exceptional digital experiences across WordPress,
-                React, Next.js, and AI automation.
+                {acf(
+                  aboutData,
+                  "about_bio_para1",
+                  "Praful Patel is a seasoned Full-Stack Web Developer with over 8 years of experience, with a focus on user-centric design, fostering creativity and collaboration to deliver exceptional digital experiences across WordPress, React, Next.js, and AI automation.",
+                )}
               </p>
               <p className="text-base text-muted-foreground leading-relaxed">
-                Based in India, Praful has collaborated with clients across the
-                globe — from startups to established enterprises — delivering
-                tailored digital solutions. He is an active contributor to the
-                WordPress community, having organised and participated in
-                multiple WordCamp events, and is passionate about open-source
-                development.
+                {acf(
+                  aboutData,
+                  "about_bio_para2",
+                  "Based in India, Praful has collaborated with clients across the globe — from startups to established enterprises — delivering tailored digital solutions. He is an active contributor to the WordPress community, having organised and participated in multiple WordCamp events, and is passionate about open-source development.",
+                )}
               </p>
 
               {/* Quick Facts */}
               <div
                 className="rounded-2xl p-5 border"
-                style={{ borderColor: "#D1DAE3", backgroundColor: "#F9FBFC" }}
+                style={{
+                  borderColor: "oklch(0.88 0.04 130)",
+                  backgroundColor: "oklch(0.96 0.02 130)",
+                }}
               >
                 <p className="text-xs font-semibold tracking-widest text-muted-foreground uppercase mb-4">
                   Quick Facts
@@ -711,27 +1246,29 @@ function AboutSection() {
               </div>
 
               <div className="flex flex-wrap gap-3 mt-1">
-                {[
-                  "WordPress",
-                  "PHP",
-                  "WooCommerce",
-                  "Shopify",
-                  "Wix",
-                  "React.js",
-                  "Next.js",
-                  "Tailwind",
-                  "N8N",
-                  "ContentStack",
-                  "REST APIs",
-                  "cPanel",
-                ].map((tag) => (
+                {(
+                  dynamicTags ?? [
+                    "WordPress",
+                    "PHP",
+                    "WooCommerce",
+                    "Shopify",
+                    "Wix",
+                    "React.js",
+                    "Next.js",
+                    "Tailwind",
+                    "N8N",
+                    "ContentStack",
+                    "REST APIs",
+                    "cPanel",
+                  ]
+                ).map((tag) => (
                   <span
                     key={tag}
                     className="text-xs font-semibold px-3 py-1.5 rounded-full border"
                     style={{
-                      color: "#2C3F4E",
-                      borderColor: "#D1DAE3",
-                      backgroundColor: "#F3F6F9",
+                      color: "oklch(0.35 0.12 148)",
+                      borderColor: "oklch(0.75 0.14 82)",
+                      backgroundColor: "oklch(0.96 0.02 130)",
                     }}
                   >
                     {tag}
@@ -805,7 +1342,7 @@ function StatCard({
       viewport={{ once: true }}
       transition={{ duration: 0.5, delay }}
       className="flex flex-col items-center gap-1 px-8 py-6 rounded-2xl"
-      style={{ backgroundColor: "#2C3F4E" }}
+      style={{ backgroundColor: "oklch(0.35 0.12 148)" }}
     >
       <span className="text-4xl font-bold text-white tabular-nums">
         {count}
@@ -870,7 +1407,11 @@ function TimelineNode({
       <div className="relative flex flex-col items-center z-10">
         <div
           className="w-14 h-14 rounded-full flex items-center justify-center shadow-lg border-4 border-white"
-          style={{ backgroundColor: isOrganiser ? "#2C3F4E" : "#4a6fa5" }}
+          style={{
+            backgroundColor: isOrganiser
+              ? "oklch(0.35 0.12 148)"
+              : "oklch(0.55 0.12 148)",
+          }}
         >
           {isOrganiser ? (
             <svg
@@ -940,17 +1481,21 @@ function TimelineCard({
 }) {
   return (
     <div
-      className="rounded-2xl p-6 border shadow-sm hover:shadow-md transition-shadow duration-300 bg-white"
-      style={{ borderColor: isOrganiser ? "#c4d4e0" : "#c8d5e8" }}
+      className="rounded-2xl p-6 border shadow-sm hover:shadow-md transition-shadow duration-300 bg-card"
+      style={{
+        borderColor: isOrganiser
+          ? "oklch(0.75 0.14 82)"
+          : "oklch(0.65 0.12 148)",
+      }}
     >
       <div className="flex items-start justify-between gap-3 mb-3">
-        <h3 className="font-bold text-base" style={{ color: "#1a2d3d" }}>
-          {item.event}
-        </h3>
+        <h3 className="font-bold text-base text-foreground">{item.event}</h3>
         <span
           className="text-xs font-semibold px-3 py-1 rounded-full whitespace-nowrap flex-shrink-0"
           style={{
-            backgroundColor: isOrganiser ? "#2C3F4E" : "#4a6fa5",
+            backgroundColor: isOrganiser
+              ? "oklch(0.35 0.12 148)"
+              : "oklch(0.55 0.12 148)",
             color: "#fff",
           }}
         >
@@ -965,16 +1510,23 @@ function TimelineCard({
 }
 
 function AchievementsSection() {
+  const { data: achievementsData } = useWPPage(WP_PAGE_IDS.achievements);
   const statsRef = useRef<HTMLDivElement>(null);
   const statsInView = useInView(statsRef, { once: true, amount: 0.4 });
 
-  const stats = [
+  const defaultStats = [
     { value: 3, suffix: "+", label: "Events Organised" },
     { value: 5, suffix: "+", label: "Community Events" },
     { value: 8, suffix: "+", label: "Years in WordPress Community" },
   ];
+  const stats = acfArray(achievementsData, "stats", defaultStats).map(
+    (s: any) => ({
+      ...s,
+      value: Number(s.value),
+    }),
+  );
 
-  const timeline: TimelineEvent[] = [
+  const defaultTimeline: TimelineEvent[] = [
     {
       role: "Organiser",
       event: "WordCamp Ahmedabad 2025",
@@ -1007,11 +1559,27 @@ function AchievementsSection() {
     },
   ];
 
+  const timeline = acfArray(
+    achievementsData,
+    "timeline",
+    defaultTimeline,
+  ) as TimelineEvent[];
+  const wpProfileLabel = acf(
+    achievementsData,
+    "wp_profile_label",
+    "View WordPress.org Profile",
+  );
+  const sectionDesc = acf(
+    achievementsData,
+    "section_description",
+    "Active contributor to the WordPress community — organising events, sharing knowledge, and building connections across India.",
+  );
+
   return (
     <section
       id="achievements"
       className="py-20 md:py-28"
-      style={{ backgroundColor: "#F3F6F9" }}
+      style={{ backgroundColor: "oklch(0.96 0.02 130)" }}
     >
       <div className="max-w-6xl mx-auto px-6">
         {/* Section heading */}
@@ -1029,8 +1597,7 @@ function AchievementsSection() {
             Achievements &amp; Community
           </h2>
           <p className="mt-4 text-muted-foreground text-base max-w-xl mx-auto">
-            Active contributor to the WordPress community — organising events,
-            sharing knowledge, and building connections across India.
+            {sectionDesc}
           </p>
         </motion.div>
 
@@ -1056,7 +1623,7 @@ function AchievementsSection() {
           {/* Vertical line (desktop only) */}
           <div
             className="hidden md:block absolute left-1/2 top-0 bottom-0 w-0.5 -translate-x-1/2"
-            style={{ backgroundColor: "#C8D8E8" }}
+            style={{ backgroundColor: "oklch(0.75 0.14 82)" }}
           />
 
           <div className="flex flex-col gap-10">
@@ -1075,20 +1642,18 @@ function AchievementsSection() {
           className="mt-16"
         >
           <a
-            href="https://profiles.wordpress.org/prafulpatel16/"
+            href="https://profiles.wordpress.org/praful2111"
             target="_blank"
             rel="noopener noreferrer"
             className="flex flex-col sm:flex-row items-center gap-5 rounded-2xl px-8 py-7 shadow-sm hover:shadow-md transition-all duration-300 group"
-            style={{ backgroundColor: "#2C3F4E" }}
+            style={{ backgroundColor: "oklch(0.35 0.12 148)" }}
             data-ocid="achievements.link"
           >
             <div className="w-16 h-16 rounded-2xl flex items-center justify-center flex-shrink-0 bg-white/10 group-hover:bg-white/20 transition-colors">
               <WordPressIcon className="w-9 h-9 text-white" />
             </div>
             <div className="flex-1 text-center sm:text-left">
-              <p className="text-white font-bold text-lg">
-                View WordPress.org Profile
-              </p>
+              <p className="text-white font-bold text-lg">{wpProfileLabel}</p>
               <p className="text-white/60 text-sm mt-1">
                 See contributions, plugins, and community activity on
                 wordpress.org/prafulpatel16
@@ -1120,7 +1685,7 @@ function SkillCardItem({ skill, index }: { skill: SkillCard; index: number }) {
       whileInView={{ opacity: 1, y: 0 }}
       viewport={{ once: true, amount: 0.2 }}
       transition={{ duration: 0.5, ease: "easeOut", delay: (index % 4) * 0.1 }}
-      className="bg-white rounded-2xl p-7 shadow-card hover:shadow-card-hover transition-shadow duration-300 flex flex-col gap-4 border border-border"
+      className="bg-card rounded-2xl p-7 shadow-card hover:shadow-card-hover transition-shadow duration-300 flex flex-col gap-4 border border-border"
       data-ocid={`skills.card.${index + 1}`}
     >
       <div
@@ -1130,16 +1695,61 @@ function SkillCardItem({ skill, index }: { skill: SkillCard; index: number }) {
         {skill.icon}
       </div>
       <h3 className="text-lg font-bold text-foreground">{skill.name}</h3>
-      <p className="text-sm text-muted-foreground leading-relaxed">
+      <p className="text-sm text-muted-foreground leading-relaxed flex-1">
         {skill.description}
       </p>
+      <button
+        type="button"
+        onClick={() =>
+          document
+            .querySelector("#contact")
+            ?.scrollIntoView({ behavior: "smooth" })
+        }
+        className="mt-2 text-sm font-semibold transition-opacity hover:opacity-80 self-start"
+        style={{ color: skill.color }}
+        data-ocid={`skills.card.contact_link.${index + 1}`}
+      >
+        Get in Touch →
+      </button>
     </motion.div>
   );
 }
 
 function SkillsSection() {
+  const { data: servicesData } = useWPPage(WP_PAGE_IDS.services);
+
+  const iconMap: Record<string, React.ReactNode> = {
+    wordpress: <WordPressIcon />,
+    woocommerce: <WooCommerceIcon />,
+    shopify: <ShopifyIcon />,
+    tailwindcss: <TailwindIcon />,
+    react: <ReactIcon />,
+    n8n: <AutomationIcon />,
+    contentful: <CmsIcon />,
+    cpanel: <DevOpsIcon />,
+  };
+
+  const dynamicServices = acfArray(servicesData, "services", skills).map(
+    (s: any) => ({
+      icon:
+        iconMap[s.icon_slug] ??
+        (s.icon_slug ? (
+          <img
+            src={`https://cdn.simpleicons.org/${s.icon_slug}`}
+            alt={s.name}
+            className="w-7 h-7"
+          />
+        ) : (
+          <DevOpsIcon />
+        )),
+      name: s.name ?? "",
+      description: s.description ?? "",
+      color: s.color ?? "#2d6a4f",
+    }),
+  );
+
   return (
-    <section id="skills" className="py-20 md:py-28 bg-white">
+    <section id="skills" className="py-20 md:py-28 bg-background">
       <div className="max-w-6xl mx-auto px-6">
         <motion.div
           initial={{ opacity: 0, y: 20 }}
@@ -1156,7 +1766,7 @@ function SkillsSection() {
           </h2>
         </motion.div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-          {skills.map((skill, i) => (
+          {dynamicServices.map((skill, i) => (
             <SkillCardItem key={skill.name} skill={skill} index={i} />
           ))}
         </div>
@@ -1165,7 +1775,195 @@ function SkillsSection() {
   );
 }
 
+// ─── Tech Stack Section ───────────────────────────────────────────────────────
+
+const techCategories = [
+  {
+    label: "CMS & E-commerce",
+    tools: [
+      { name: "WordPress", slug: "wordpress", color: "21759B" },
+      { name: "WooCommerce", slug: "woocommerce", color: "96588A" },
+      { name: "Shopify", slug: "shopify", color: "96BF48" },
+      { name: "Wix", slug: "wix", color: "FAAD4D" },
+      { name: "Squarespace", slug: "squarespace", color: "000000" },
+      { name: "BigCommerce", slug: "bigcommerce", color: "121118" },
+      { name: "Webflow", slug: "webflow", color: "4353FF" },
+      { name: "HubSpot CMS", slug: "hubspot", color: "FF7A59" },
+      { name: "Strapi", slug: "strapi", color: "4945FF" },
+    ],
+  },
+  {
+    label: "Frontend",
+    tools: [
+      { name: "HTML5", slug: "html5", color: "E34F26" },
+      {
+        name: "CSS3",
+        slug: null,
+        color: null,
+        iconUrl:
+          "https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/css3/css3-original.svg",
+      },
+      { name: "JavaScript", slug: "javascript", color: "F7DF1E" },
+      { name: "Tailwind CSS", slug: "tailwindcss", color: "06B6D4" },
+      { name: "Bootstrap", slug: "bootstrap", color: "7952B3" },
+      { name: "React", slug: "react", color: "61DAFB" },
+      { name: "Vue.js", slug: "vuedotjs", color: "4FC08D" },
+      { name: "Next.js", slug: "nextdotjs", color: "000000" },
+      { name: "TypeScript", slug: "typescript", color: "3178C6" },
+    ],
+  },
+  {
+    label: "Backend & CMS",
+    tools: [
+      { name: "PHP", slug: "php", color: "777BB4" },
+      { name: "Node.js", slug: "nodedotjs", color: "339933" },
+      { name: "ContentStack", slug: null, emoji: "🗂️", color: null },
+    ],
+  },
+  {
+    label: "AI & Automation",
+    tools: [
+      { name: "N8N", slug: "n8n", color: "EA4B71" },
+      { name: "GoHighLevel", slug: null, emoji: "⚙️", color: null },
+      { name: "Make", slug: "make", color: "6D00CC" },
+      { name: "Monday.com", slug: null, color: null, emoji: "📋" },
+    ],
+  },
+  {
+    label: "Cloud",
+    tools: [
+      {
+        name: "AWS",
+        slug: null,
+        color: null,
+        iconUrl:
+          "https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/amazonwebservices/amazonwebservices-original-wordmark.svg",
+      },
+      { name: "Google Cloud", slug: "googlecloud", color: "4285F4" },
+      { name: "DigitalOcean", slug: "digitalocean", color: "0080FF" },
+      {
+        name: "Azure",
+        slug: null,
+        color: null,
+        iconUrl:
+          "https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/azure/azure-original.svg",
+      },
+    ],
+  },
+  {
+    label: "Third-Party Integrations",
+    tools: [
+      {
+        name: "Salesforce",
+        slug: null,
+        color: null,
+        iconUrl:
+          "https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/salesforce/salesforce-original.svg",
+      },
+      { name: "HubSpot", slug: "hubspot", color: "FF7A59" },
+      { name: "Zoho", slug: "zoho", color: "E42527" },
+      { name: "GA4", slug: "googleanalytics", color: "E37400" },
+    ],
+  },
+  {
+    label: "DevOps & Hosting",
+    tools: [
+      { name: "cPanel", slug: "cpanel", color: "FF6C2C" },
+      { name: "Git", slug: "git", color: "F05032" },
+      { name: "Docker", slug: "docker", color: "2496ED" },
+      { name: "Linux", slug: "linux", color: "FCC624" },
+      { name: "Cloudflare", slug: "cloudflare", color: "F48120" },
+      { name: "Kinsta", slug: "kinsta", color: "1D0C3E" },
+      { name: "WP Engine", slug: "wpengine", color: "40BF7A" },
+      { name: "WP VIP", slug: null, emoji: "🏢", color: null },
+      { name: "ManageWP", slug: null, emoji: "🔧", color: null },
+    ],
+  },
+];
+
+type Tool = {
+  name: string;
+  slug: string | null;
+  color: string | null;
+  emoji?: string;
+  iconUrl?: string;
+};
+
+function ToolPill({ tool }: { tool: Tool }) {
+  return (
+    <div className="bg-card border border-border rounded-full px-4 py-2 flex items-center gap-2 text-sm font-medium text-foreground hover:border-primary/50 hover:shadow-sm transition-all">
+      {tool.iconUrl ? (
+        <img
+          src={tool.iconUrl}
+          alt={tool.name}
+          className="w-5 h-5 flex-shrink-0 object-contain"
+          loading="lazy"
+        />
+      ) : tool.slug ? (
+        <img
+          src={`https://cdn.simpleicons.org/${tool.slug}/${tool.color ?? "888888"}`}
+          alt={tool.name}
+          className="w-5 h-5 flex-shrink-0"
+          loading="lazy"
+        />
+      ) : (
+        <span className="text-base leading-none">{tool.emoji ?? "🔧"}</span>
+      )}
+      <span>{tool.name}</span>
+    </div>
+  );
+}
+
+function TechStackSection() {
+  return (
+    <section id="tech-stack" className="py-20 md:py-28 bg-muted/30">
+      <div className="max-w-6xl mx-auto px-6">
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true, amount: 0.3 }}
+          transition={{ duration: 0.5 }}
+          className="text-center mb-14"
+        >
+          <p className="text-xs font-semibold tracking-widest text-primary uppercase mb-2">
+            My Toolkit
+          </p>
+          <h2 className="text-3xl md:text-4xl font-bold text-foreground">
+            Tech Stack &amp; Tools I Use
+          </h2>
+          <p className="mt-3 text-muted-foreground max-w-xl mx-auto">
+            A curated collection of platforms, frameworks, and tools I rely on
+            to build and ship great products.
+          </p>
+        </motion.div>
+
+        <div className="space-y-10">
+          {techCategories.map((category, catIndex) => (
+            <motion.div
+              key={category.label}
+              initial={{ opacity: 0, y: 24 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.2 }}
+              transition={{ duration: 0.45, delay: catIndex * 0.08 }}
+            >
+              <h3 className="text-xs font-bold uppercase tracking-widest text-primary mb-4">
+                {category.label}
+              </h3>
+              <div className="flex flex-wrap gap-3">
+                {category.tools.map((tool) => (
+                  <ToolPill key={tool.name} tool={tool} />
+                ))}
+              </div>
+            </motion.div>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function ContactSection() {
+  const { data: contactData } = useWPPage(WP_PAGE_IDS.contact);
   const { actor } = useActor();
   const [form, setForm] = useState({ name: "", email: "", message: "" });
   const [submitted, setSubmitted] = useState(false);
@@ -1195,7 +1993,7 @@ function ContactSection() {
     <section
       id="contact"
       className="py-20 md:py-28"
-      style={{ backgroundColor: "#2C3F4E" }}
+      style={{ backgroundColor: "oklch(0.35 0.12 148)" }}
     >
       <div className="max-w-6xl mx-auto px-6">
         <div className="grid md:grid-cols-5 gap-14 items-start">
@@ -1210,12 +2008,12 @@ function ContactSection() {
             <div>
               <p
                 className="text-xs font-semibold tracking-widest uppercase mb-2"
-                style={{ color: "#8FB8D4" }}
+                style={{ color: "oklch(0.85 0.12 82)" }}
               >
                 Get in Touch
               </p>
               <h2 className="text-3xl md:text-4xl font-bold text-white">
-                Let's Connect
+                {acf(contactData, "contact_heading", "Let's Connect")}
               </h2>
             </div>
 
@@ -1327,7 +2125,7 @@ function ContactSection() {
                   type="submit"
                   disabled={submitting || !actor}
                   className="self-start px-8 py-3 rounded-full font-semibold text-base bg-white hover:bg-white/90"
-                  style={{ color: "#2C3F4E" }}
+                  style={{ color: "oklch(0.35 0.12 148)" }}
                   data-ocid="contact.submit_button"
                 >
                   {submitting ? "Sending…" : "Send Message"}
@@ -1372,10 +2170,10 @@ function ContactSection() {
                     Email
                   </p>
                   <a
-                    href="mailto:praful2111@gmail.com"
+                    href={`mailto:${acf(contactData, "contact_email", "praful2111@gmail.com")}`}
                     className="text-white font-medium text-sm hover:text-white/80 transition-colors"
                   >
-                    praful2111@gmail.com
+                    {acf(contactData, "contact_email", "praful2111@gmail.com")}
                   </a>
                 </div>
               </div>
@@ -1401,10 +2199,10 @@ function ContactSection() {
                     Phone
                   </p>
                   <a
-                    href="tel:+919898699824"
+                    href={`tel:${acf(contactData, "contact_phone", "+919898699824")}`}
                     className="text-white font-medium text-sm hover:text-white/80 transition-colors"
                   >
-                    +91 9898699824
+                    {acf(contactData, "contact_phone", "+91 9898699824")}
                   </a>
                 </div>
               </div>
@@ -1412,7 +2210,7 @@ function ContactSection() {
 
             <div className="flex gap-3 mt-4">
               <a
-                href="https://github.com"
+                href="https://github.com/praful2111"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-10 h-10 rounded-xl flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 transition-all"
@@ -1422,7 +2220,7 @@ function ContactSection() {
                 <GitHubIcon />
               </a>
               <a
-                href="https://facebook.com"
+                href="https://www.facebook.com/praful2111/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-10 h-10 rounded-xl flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 transition-all"
@@ -1432,7 +2230,7 @@ function ContactSection() {
                 <FacebookIcon />
               </a>
               <a
-                href="https://instagram.com"
+                href="https://www.instagram.com/praful2111/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-10 h-10 rounded-xl flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 transition-all"
@@ -1442,7 +2240,7 @@ function ContactSection() {
                 <InstagramIcon />
               </a>
               <a
-                href="https://x.com"
+                href="https://x.com/praful2111"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-10 h-10 rounded-xl flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 transition-all"
@@ -1452,14 +2250,14 @@ function ContactSection() {
                 <XIcon />
               </a>
               <a
-                href="https://profiles.wordpress.org/prafulpatel16/"
+                href="https://profiles.wordpress.org/praful2111"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-10 h-10 rounded-xl flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 transition-all"
                 aria-label="WordPress.org"
                 data-ocid="contact.link"
               >
-                <WordPressIcon className="w-5 h-5" />
+                <WordPressIcon className="w-5 h-5 text-white" />
               </a>
             </div>
           </motion.div>
@@ -1479,7 +2277,7 @@ function Footer() {
     <footer
       className="py-6 border-t"
       style={{
-        backgroundColor: "#263545",
+        backgroundColor: "oklch(0.28 0.10 148)",
         borderColor: "rgba(255,255,255,0.1)",
       }}
     >
@@ -1497,7 +2295,7 @@ function Footer() {
         </p>
         <div className="flex items-center gap-3">
           <a
-            href="https://github.com"
+            href="https://github.com/praful2111"
             target="_blank"
             rel="noopener noreferrer"
             className="text-white/50 hover:text-white transition-colors"
@@ -1506,7 +2304,7 @@ function Footer() {
             <GitHubIcon />
           </a>
           <a
-            href="https://facebook.com"
+            href="https://www.facebook.com/praful2111/"
             target="_blank"
             rel="noopener noreferrer"
             className="text-white/50 hover:text-white transition-colors"
@@ -1515,13 +2313,31 @@ function Footer() {
             <FacebookIcon />
           </a>
           <a
-            href="https://instagram.com"
+            href="https://www.instagram.com/praful2111/"
             target="_blank"
             rel="noopener noreferrer"
             className="text-white/50 hover:text-white transition-colors"
             aria-label="Instagram"
           >
             <InstagramIcon />
+          </a>
+          <a
+            href="https://x.com/praful2111"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-white/50 hover:text-white transition-colors"
+            aria-label="X (Twitter)"
+          >
+            <XIcon />
+          </a>
+          <a
+            href="https://profiles.wordpress.org/praful2111"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-white/50 hover:text-white transition-colors"
+            aria-label="WordPress.org"
+          >
+            <WordPressIcon className="w-5 h-5 text-white" />
           </a>
         </div>
       </div>
@@ -1531,7 +2347,10 @@ function Footer() {
 
 // ─── App ──────────────────────────────────────────────────────────────────────
 
-export default function App() {
+function HomePage() {
+  useEffect(() => {
+    document.title = "Praful Patel | WordPress & Full-Stack Developer";
+  }, []);
   return (
     <div className="min-h-screen flex flex-col">
       <Header />
@@ -1540,9 +2359,48 @@ export default function App() {
         <AboutSection />
         <AchievementsSection />
         <SkillsSection />
+        <TechStackSection />
+        <BlogSection limit={3} />
         <ContactSection />
       </main>
       <Footer />
     </div>
+  );
+}
+
+function BlogListingPage() {
+  useEffect(() => {
+    document.title = "Blog & Insights | Praful Patel";
+  }, []);
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header />
+      <main className="flex-1 pt-20">
+        <BlogSection />
+      </main>
+      <Footer />
+    </div>
+  );
+}
+
+function BlogDetailPage() {
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header />
+      <main className="flex-1 pt-20">
+        <BlogDetail />
+      </main>
+      <Footer />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <Routes>
+      <Route path="/" element={<HomePage />} />
+      <Route path="/blog" element={<BlogListingPage />} />
+      <Route path="/blog/:slug" element={<BlogDetailPage />} />
+    </Routes>
   );
 }
