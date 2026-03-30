@@ -488,8 +488,8 @@ function ShopifyIcon({ className = "w-10 h-10" }: { className?: string }) {
 function TailwindIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
     <img
-      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/html5/html5-original.svg"
-      alt="HTML5"
+      src="https://cdn.simpleicons.org/tailwindcss/06B6D4"
+      alt="Tailwind CSS"
       className={className}
     />
   );
@@ -498,8 +498,8 @@ function TailwindIcon({ className = "w-10 h-10" }: { className?: string }) {
 function ReactIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
     <img
-      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/nextjs/nextjs-original.svg"
-      alt="Next.js"
+      src="https://cdn.jsdelivr.net/gh/devicons/devicon@v2.16.0/icons/react/react-original.svg"
+      alt="React.js"
       className={className}
     />
   );
@@ -508,8 +508,8 @@ function ReactIcon({ className = "w-10 h-10" }: { className?: string }) {
 function AutomationIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
     <img
-      src="https://cdn.simpleicons.org/make/6D00CC"
-      alt="Make Automation"
+      src="https://cdn.simpleicons.org/n8n/EA4B71"
+      alt="N8N Automation"
       className={className}
     />
   );
@@ -518,8 +518,8 @@ function AutomationIcon({ className = "w-10 h-10" }: { className?: string }) {
 function CmsIcon({ className = "w-10 h-10" }: { className?: string }) {
   return (
     <img
-      src="https://cdn.simpleicons.org/strapi/2F2E8B"
-      alt="Headless CMS"
+      src="https://cdn.simpleicons.org/contentstack/5B5FC7"
+      alt="ContentStack CMS"
       className={className}
     />
   );
